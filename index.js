@@ -8,6 +8,13 @@
  * Reading the log and generating the title are separate steps (`readSessionInput`
  * then `generateTitle`) so the Session is only touched inside the synchronous
  * inspect window, never after it.
+ *
+ * The conversation goes in whole: every human message at full length, no
+ * excerpt cap. Only the output side stays bounded so one call cannot run away.
+ *
+ * Failures carry a stable machine `code` next to a readable Chinese `message`,
+ * plus the underlying transport detail when there is one, so the UI can render
+ * every failure in the reader's own language instead of echoing Host wording.
  */
 
 export const name = 'dsh-ai-session-rename'
@@ -17,10 +24,7 @@ export const inject = ['connection', 'llm', 'sessionQuery', 'tools']
 const ROUTE_PATH = '/api/ai-session-rename'
 const PURPOSE_LABEL = 'ai-session-rename'
 
-/** Bounds keep the prompt cheap and the call predictable. */
-const MAX_MESSAGES = 40
-const MAX_MESSAGE_CHARS = 2000
-const MAX_INPUT_BYTES = 24000
+/** Only the output side stays bounded. */
 const MAX_OUTPUT_TOKENS = 96
 const TIMEOUT_MS = 45000
 const MAX_TITLE_CHARS = 24
@@ -45,7 +49,7 @@ function textOf(message) {
 
 /**
  * Human prompts only: `source.kind === 'user'` excludes injected context,
- * goal continuation rounds, and tool traffic.
+ * goal continuation rounds, and tool traffic. Nothing is dropped or shortened.
  */
 function userPrompts(messages) {
   const prompts = []
@@ -54,9 +58,25 @@ function userPrompts(messages) {
     if (message.source?.kind !== 'user') continue
     const text = textOf(message)
     if (text.length === 0) continue
-    prompts.push(text.length > MAX_MESSAGE_CHARS ? text.slice(0, MAX_MESSAGE_CHARS) : text)
+    prompts.push(text)
   }
-  return prompts.slice(-MAX_MESSAGES)
+  return prompts
+}
+
+/** A failure: stable code, readable Chinese message, optional underlying detail. */
+function fail(code, message, detail) {
+  const error = new Error(message)
+  error.code = code
+  if (typeof detail === 'string' && detail.length > 0) error.detail = detail
+  return error
+}
+
+/** A failure's readable text, whatever shape it arrived in. */
+function messageOf(error) {
+  if (error instanceof Error) return error.message
+  if (typeof error === 'string') return error
+  const message = error?.message
+  return typeof message === 'string' ? message : String(error ?? '')
 }
 
 /** Trim markdown/quote decoration models sometimes wrap a one-line answer in. */
@@ -119,29 +139,30 @@ function readSessionInput(ctx, session) {
  */
 async function generateTitle(ctx, input, signal) {
   if (input.prompts.length === 0) {
-    throw new Error('this session has no user messages to name it from yet')
+    throw fail('no-user-messages', '这个会话里还没有你的提问，暂时没法根据对话命名。')
   }
   if (input.route === undefined) {
-    throw new Error('no model route is recorded for this session and no default model is configured')
+    throw fail('no-model-route', '这个会话没有记录用过的模型，也没有配置默认模型，不知道该用哪个模型生成标题。')
   }
   const framed = [
     'Generate the session title from this JSON array of human messages:',
     JSON.stringify(input.prompts, undefined, 2),
   ].join('\n')
-  const inputBytes = Buffer.byteLength(framed, 'utf8')
-  if (inputBytes > MAX_INPUT_BYTES) {
-    throw new Error(`conversation excerpt is ${inputBytes} bytes, exceeding the ${MAX_INPUT_BYTES} byte limit`)
-  }
   const deadline = AbortSignal.timeout(TIMEOUT_MS)
   const combined = signal === undefined ? deadline : AbortSignal.any([signal, deadline])
-  const call = await ctx.llm.prepareCall(
-    { ...input.route, maxTokens: MAX_OUTPUT_TOKENS, temperature: 0.2 },
-    combined,
-    (controls, model) => {
-      const effort = model.reasoning?.efforts?.[0]?.id
-      return effort === undefined ? controls : { ...controls, reasoningEffort: effort }
-    },
-  )
+  let call
+  try {
+    call = await ctx.llm.prepareCall(
+      { ...input.route, maxTokens: MAX_OUTPUT_TOKENS, temperature: 0.2 },
+      combined,
+      (controls, model) => {
+        const effort = model.reasoning?.efforts?.[0]?.id
+        return effort === undefined ? controls : { ...controls, reasoningEffort: effort }
+      },
+    )
+  } catch (error) {
+    throw fail('prepare-failed', '无法发起模型调用，请检查这个会话用的模型是否还能访问。', messageOf(error))
+  }
   const options = {
     ...call.config,
     messages: [{ role: 'user', content: [{ type: 'text', text: framed }] }],
@@ -151,18 +172,45 @@ async function generateTitle(ctx, input, signal) {
   }
   let text = ''
   let finish
-  for await (const chunk of call.stream(options)) {
-    if (chunk.type === 'text-delta') text += chunk.text
-    else if (chunk.type === 'finish') finish = chunk.reason
+  try {
+    for await (const chunk of call.stream(options)) {
+      if (chunk.type === 'text-delta') text += chunk.text
+      else if (chunk.type === 'finish') finish = chunk.reason
+    }
+  } catch (error) {
+    throw fail('stream-failed', '生成标题时模型调用中断了，对话可能太长或网络不稳，可以再试一次。', messageOf(error))
   }
   const kind = finish?.kind
-  if (kind === 'aborted') throw new Error('title generation was cancelled')
-  if (kind === 'error') throw new Error(finish?.failure?.message ?? 'title generation failed')
-  if (kind === 'max-tokens') throw new Error('title generation hit the output token limit')
-  if (kind === 'tool-calls') throw new Error('title generation must return text only')
+  if (kind === 'aborted') throw fail('cancelled', '标题生成被取消了。')
+  if (kind === 'error') {
+    throw fail('model-error', '模型调用失败，没有返回标题。', messageOf(finish?.failure))
+  }
+  if (kind === 'max-tokens') throw fail('output-limit', '标题生成撞到了输出上限，没能写完一行标题。')
+  if (kind === 'tool-calls') throw fail('not-text', '模型没有直接给标题，而是尝试调用工具；标题必须是一行纯文本。')
   const title = titleFromOutput(text)
-  if (title === undefined) throw new Error('the model returned an empty title')
+  if (title === undefined) throw fail('empty-title', '模型返回了空标题。')
   return { sessionId: input.sessionId, title, provider: call.config.provider, model: call.config.model }
+}
+
+/**
+ * Read one session's input, translating the lookup's own failures.
+ * `inspectSession` rejects for an unknown id and for a session that cannot be
+ * resumed; both used to surface as English platform text.
+ */
+async function inspectSession(ctx, sessionId, signal) {
+  try {
+    return await ctx.sessionQuery.inspectSession(
+      sessionId,
+      session => readSessionInput(ctx, session),
+      signal,
+    )
+  } catch (error) {
+    const detail = messageOf(error)
+    if (/not found|no such session|unknown session/i.test(detail)) {
+      throw fail('session-not-found', '找不到这个会话，它可能已经被删除了。', detail)
+    }
+    throw fail('session-unavailable', '读不到这个会话的内容，它可能正忙或者已经关闭。', detail)
+  }
 }
 
 function json(body, status = 200) {
@@ -172,9 +220,14 @@ function json(body, status = 200) {
   })
 }
 
+/** Turn any thrown value into `{ error: { code, message, detail? } }`. */
 function failure(error, status = 500) {
-  const message = error instanceof Error ? error.message : String(error)
-  return json({ error: { code: 'ai-session-rename/failed', message } }, status)
+  const code = typeof error?.code === 'string' ? error.code : 'ai-session-rename/failed'
+  const message = messageOf(error)
+  const body = { code, message }
+  const detail = error?.detail
+  if (typeof detail === 'string' && detail.length > 0 && detail !== message) body.detail = detail
+  return json({ error: body }, status)
 }
 
 /** The one agent tool: rename the calling session from its own conversation. */
@@ -204,23 +257,23 @@ function renameTool(ctx) {
         additionalProperties: false,
       },
       render(_args, value) {
-        return [{ type: 'text', text: `Renamed the session to "${value.title}".` }]
+        return [{ type: 'text', text: `已把会话重命名为「${value.title}」。` }]
       },
     },
     async execute(args, exec) {
       const session = exec.agent?.session
       if (session === undefined) {
-        throw new Error('session_rename_ai needs a calling session')
+        throw fail('no-calling-session', 'session_rename_ai 只能在一个会话里被调用，当前没有可用的会话。')
       }
       const requested = typeof args?.sessionId === 'string' ? args.sessionId.trim() : ''
       if (requested.length > 0 && requested !== session.id) {
-        throw new Error(`only the calling session can be renamed; refusing "${requested}"`)
+        throw fail('not-calling-session', `只能重命名当前会话，不能改「${requested}」，以免悄悄改掉你没在看的会话。`)
       }
       const input = readSessionInput(ctx, session)
       const generated = await generateTitle(ctx, input, exec.signal)
       const titles = ctx.get('sessionTitle')
       if (titles === undefined) {
-        throw new Error('this deployment mounts no session-title service')
+        throw fail('no-title-service', '当前部署没有挂载会话标题服务，没法写入标题。')
       }
       const accepted = titles.rename(session, generated.title)
       return { sessionId: session.id, title: accepted.title }
@@ -241,13 +294,9 @@ export function apply(ctx) {
         const body = await request.json().catch(() => undefined)
         const sessionId = typeof body?.sessionId === 'string' ? body.sessionId.trim() : ''
         if (sessionId.length === 0) {
-          return json({ error: { code: 'ai-session-rename/bad-request', message: 'sessionId is required' } }, 400)
+          return failure(fail('bad-request', '请求里没有会话标识，不知道要给哪个会话改名。'), 400)
         }
-        const input = await ctx.sessionQuery.inspectSession(
-          sessionId,
-          session => readSessionInput(ctx, session),
-          request.signal,
-        )
+        const input = await inspectSession(ctx, sessionId, request.signal)
         return json(await generateTitle(ctx, input, request.signal))
       } catch (error) {
         return failure(error)
